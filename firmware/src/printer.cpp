@@ -244,31 +244,6 @@ static void handleCtx() {
   server.send(200, "text/plain", "ok");
 }
 
-// POST /btpair {"key":<update password>}: opens the Bluetooth pairing window from the laptop (for
-// debugging pairing without walking to the puck).
-static void handleBtPair() {
-  JsonDocument doc;
-  if (deserializeJson(doc, server.arg("plain")) || strcmp(doc["key"] | "", OTA_PASSWORD)) return server.send(403, "text/plain", "wrong key");
-  ble::startPairing();
-  int off = doc["wifi_off_s"] | 0;  // test: take Wi-Fi off the radio for a while, to see if it disturbs pairing
-  server.send(200, "text/plain", off ? "pairing window open, wifi off" : "pairing window open");
-  if (off > 0) {
-    delay(200);
-    evlog::add("test: wifi off for %d s during pairing", off);
-    WiFi.disconnect(false, false);
-    WiFi.mode(WIFI_OFF);
-    uint32_t until = millis() + off * 1000UL;
-    while ((int32_t)(until - millis()) > 0) {
-      ble::loop();
-      evlog::flush();
-      delay(20);
-    }
-    WiFi.mode(WIFI_STA);
-    WiFi.begin();
-    evlog::add("test: wifi back on");
-  }
-}
-
 static void handleNames() {
   for (int i = 0; i < ble::bondCount(); i++)
     if (server.hasArg("n" + String(i))) ble::setBondName(i, server.arg("n" + String(i)).c_str());
@@ -303,7 +278,6 @@ void begin() {
   server.on("/ctx", HTTP_POST, handleCtx);
   server.on("/status", HTTP_GET, handleStatus);
   server.on("/log", HTTP_GET, handleLog);
-  server.on("/btpair", HTTP_POST, handleBtPair);
   xTaskCreatePinnedToCore(mqttTask, "printer", 12 * 1024, nullptr, 1, nullptr, 0);
 }
 

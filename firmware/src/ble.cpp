@@ -313,42 +313,42 @@ static int onGapEvent(struct ble_gap_event *e, void *) {
 
 // While the pairing window is open (and a minute after), NimBLE's own debug lines go into the event
 // log, so a pairing that stalls shows which step it stopped at. Outside that, they are dropped.
+// Every other log line (ESP errors and warnings) goes on to the previous handler as before.
 static vprintf_like_t serialVprintf = nullptr;
 static uint32_t traceLines = 0;
 
 static int captureLog(const char *fmt, va_list ap) {
+  char buf[150];
+  va_list copy;
+  va_copy(copy, ap);
+  int n = vsnprintf(buf, sizeof buf, fmt, copy);
+  va_end(copy);
+  if (n <= 0 || !strstr(buf, "NimBLE")) return serialVprintf ? serialVprintf(fmt, ap) : vprintf(fmt, ap);
   bool tracing = pairingUntil && (int32_t)(pairingUntil + 60000 - millis()) > 0 && traceLines < 400;
-  if (tracing && strstr(fmt, "%")) {
-    char buf[150];
-    va_list copy;
-    va_copy(copy, ap);
-    int n = vsnprintf(buf, sizeof buf, fmt, copy);
-    va_end(copy);
-    if (n > 0 && strstr(buf, "NimBLE")) {
-      // Drop the color codes and "(timestamp) NimBLE:" prefix; keep the message.
-      char *m = strstr(buf, "NimBLE: ");
-      m = m ? m + 8 : buf;
-      for (char *c = m; *c; c++)
-        if (*c == '\n' || *c == '\r' || *c == 27) *c = ' ';
-      // Hex dumps come one byte per call ("0x04 "): gather them into one line of bytes.
-      static char hex[100];
-      static size_t hexLen = 0;
-      while (*m == ' ') m++;
-      if (!strncmp(m, "0x", 2) && strlen(m) >= 4) {
-        if (hexLen + 3 < sizeof hex) hex[hexLen++] = m[2], hex[hexLen++] = m[3], hex[hexLen++] = ' ', hex[hexLen] = 0;
-        return 0;
-      }
-      if (hexLen) {
-        traceLines++;
-        evlog::add("nimble   bytes: %s", hex);
-        hexLen = 0;
-      }
-      if (strlen(m) < 12) return 0;
-      traceLines++;
-      evlog::add("nimble %s", m);
+  if (tracing) {
+    // Drop the color codes and "(timestamp) NimBLE:" prefix; keep the message.
+    char *m = strstr(buf, "NimBLE: ");
+    m = m ? m + 8 : buf;
+    for (char *c = m; *c; c++)
+      if (*c == '\n' || *c == '\r' || *c == 27) *c = ' ';
+    // Hex dumps come one byte per call ("0x04 "): gather them into one line of bytes.
+    static char hex[100];
+    static size_t hexLen = 0;
+    while (*m == ' ') m++;
+    if (!strncmp(m, "0x", 2) && strlen(m) >= 4) {
+      if (hexLen + 3 < sizeof hex) hex[hexLen++] = m[2], hex[hexLen++] = m[3], hex[hexLen++] = ' ', hex[hexLen] = 0;
+      return 0;
     }
+    if (hexLen) {
+      traceLines++;
+      evlog::add("nimble   bytes: %s", hex);
+      hexLen = 0;
+    }
+    if (strlen(m) < 12) return 0;
+    traceLines++;
+    evlog::add("nimble %s", m);
   }
-  return 0;  // nothing reads USB serial on battery; the event log has what matters
+  return 0;  // NimBLE's debug lines: only the event log keeps them
 }
 
 // NimBLE's stock store handler unpairs the oldest computer whenever its subscription table fills up,
