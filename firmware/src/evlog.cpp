@@ -4,6 +4,7 @@
 
 #include <LittleFS.h>
 #include <WiFi.h>
+#include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <stdarg.h>
 #include <time.h>
@@ -11,10 +12,13 @@
 namespace evlog {
 
 constexpr const char *FILE_NOW = "/log.txt", *FILE_OLD = "/log.old";
-constexpr size_t MAX_FILE = 24 * 1024, MAX_PENDING = 24, LINE = 200;
+constexpr size_t MAX_FILE = 24 * 1024, MAX_PENDING = 160, LINE = 200;
 
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-static char pending[MAX_PENDING][LINE];  // plain buffers: no allocation inside the critical section
+// Plain buffers in PSRAM (a Bluetooth trace can add a hundred lines between flushes): no allocation
+// inside the critical section.
+static char (*pending)[LINE] = (char (*)[LINE])heap_caps_malloc(MAX_PENDING * LINE, MALLOC_CAP_SPIRAM);
+static char (*batch)[LINE] = (char (*)[LINE])heap_caps_malloc(MAX_PENDING * LINE, MALLOC_CAP_SPIRAM);
 static volatile size_t pendingCount = 0;
 static uint32_t dropped = 0;  // lines lost because the queue was full
 
@@ -49,9 +53,11 @@ void add(const char *fmt, ...) {
   char line[LINE];
   snprintf(line, sizeof line, "%s up=%lus rssi=%d heap=%uk %s", stamp, (unsigned long)(millis() / 1000),
            WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0, (unsigned)(ESP.getFreeHeap() / 1024), msg);
-  Serial.printf("{\"evt\":\"log\",\"line\":\"%s\"}\n", line);
+  // Only with a computer on USB: with nothing reading, a write waits for its timeout, and this runs
+  // inside Bluetooth callbacks too.
+  if (Serial) Serial.printf("{\"evt\":\"log\",\"line\":\"%s\"}\n", line);
   portENTER_CRITICAL(&mux);
-  if (pendingCount < MAX_PENDING) {
+  if (pending && pendingCount < MAX_PENDING) {
     memcpy(pending[pendingCount], line, LINE);
     pendingCount = pendingCount + 1;
   } else {
@@ -61,8 +67,7 @@ void add(const char *fmt, ...) {
 }
 
 void flush() {
-  if (!pendingCount) return;
-  static char batch[MAX_PENDING][LINE];
+  if (!pendingCount || !batch) return;
   portENTER_CRITICAL(&mux);
   size_t n = pendingCount;
   memcpy(batch, pending, n * LINE);

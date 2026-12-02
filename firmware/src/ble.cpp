@@ -6,6 +6,7 @@
 #include <Preferences.h>
 
 #include "evlog.h"
+#include "nimble/porting/nimble/include/os/os_mbuf.h"
 
 #include <set>
 #include <string>
@@ -62,6 +63,7 @@ static std::set<std::string> known;  // identity addresses that may connect (pai
 static std::string targetId;         // the computer that receives the keys
 static uint32_t pairingUntil = 0;
 static volatile uint32_t refusedAt = 0;  // when a computer last tried to pair outside the window
+static volatile uint32_t passkey = 0;   // the code shown on screen while a computer pairs, 0 = none
 static volatile uint32_t connects = 0;   // paired computers that have connected since boot
 static uint32_t stalePairAt = 0;         // when a computer last connected with a pairing we don't have
 static volatile uint32_t activeAt = 0;   // when a companion last reported keyboard or mouse use
@@ -94,11 +96,16 @@ static String keyFor(char kind, const std::string &id) {
   return k.substring(0, 15);  // NVS keys are at most 15 characters
 }
 
+static bool isMac(const std::string &id);
+
+// What the puck calls a computer: the name you gave it on the web page, or else just "Mac" or "PC"
+// (a Mac often reports a serial-number-like name, a PC its own, and neither says which is which).
 static String nameOf(const std::string &id, int fallbackIndex) {
   String v = prefs.getString(keyFor('n', id).c_str(), "");
-  if (!v.length()) v = prefs.getString(keyFor('h', id).c_str(), "");
-  if (!v.length()) v = "Device " + String(fallbackIndex + 1);
-  return v;
+  if (v.length()) return v;
+  if (isMac(id)) return "Mac";
+  if (prefs.getString(keyFor('h', id).c_str(), "").length()) return "PC";
+  return "Device " + String(fallbackIndex + 1);
 }
 
 const char *bondName(int i) {
@@ -119,7 +126,7 @@ void setBondName(int i, const char *name) {
 // name the computer itself reports (a Mac reports e.g. "Alex's MacBook Pro").
 static bool isMac(const std::string &id) {
   if (prefs.getBool(keyFor('m', id).c_str(), false)) return true;  // it offered Apple's Continuity service
-  String n = nameOf(id, 0);
+  String n = prefs.getString(keyFor('n', id).c_str(), "") + " " + prefs.getString(keyFor('h', id).c_str(), "");
   n.toLowerCase();
   return n.indexOf("mac") >= 0 || n.indexOf("apple") >= 0 || n.indexOf("imac") >= 0;
 }
@@ -196,6 +203,8 @@ static void pruneDisconnected() {
   }
 }
 
+extern "C" int ble_hs_hci_cmd_tx(uint16_t opcode, const void *cmd, uint8_t cmd_len, void *rsp, uint8_t rsp_len);
+
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *s, ble_gap_conn_desc *desc) override {
     Peer p;
@@ -203,19 +212,33 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     p.id = idOf(NimBLEAddress(desc->peer_id_addr));
     p.at = millis();
     peers.push_back(p);
-    // Ask for a quick connection interval so key presses feel instant.
-    // A relaxed interval (30-50 ms) leaves the shared radio time for Wi-Fi; keys still feel instant.
-    s->updateConnParams(desc->conn_handle, 24, 40, 4, 400);
-    evlog::add("bt connect %s handle=%d", p.id.c_str(), desc->conn_handle);
+    // The relaxed connection interval (30-50 ms, which leaves the radio time for Wi-Fi) is asked for
+    // only once the link is encrypted: changing it in the middle of a first pairing can stall it.
+    evlog::add("bt connect %s handle=%d bufs=%d", p.id.c_str(), desc->conn_handle, os_msys_num_free());
+    // Windows reads the puck's Bluetooth version as it connects and waits for the answer before pairing;
+    // this radio never answered it (Windows traces, 2026-11-26), so the pairing stalled. Starting the
+    // version exchange from the puck's side first gets it answered.
+    uint8_t h[2] = {(uint8_t)(desc->conn_handle & 0xff), (uint8_t)(desc->conn_handle >> 8)};
+    int rc = ble_hs_hci_cmd_tx(0x041D, h, sizeof h, nullptr, 0);  // HCI Read Remote Version Information
+    evlog::add("bt version exchange started rc=%d", rc);
+  }
+
+  // A 6-digit code shown on screen, for PIN-protected pairing (off by default; see setSecurityIOCap).
+  uint32_t onPassKeyRequest() override {
+    passkey = 100000 + esp_random() % 900000;
+    evlog::add("bt pairing code shown on screen");
+    return passkey;
   }
 
   void onDisconnect(NimBLEServer *s, ble_gap_conn_desc *desc) override {
+    passkey = 0;
     std::string id = idOf(NimBLEAddress(desc->peer_id_addr));
     evlog::add("bt disconnect %s (%s)", nameOf(id, 0).c_str(), id.c_str());
     pruneDisconnected();
   }
 
   void onAuthenticationComplete(ble_gap_conn_desc *desc) override {
+    passkey = 0;
     std::string id = idOf(NimBLEAddress(desc->peer_id_addr));
     bool wasKnown = known.count(id) > 0;
     bool open = (int32_t)(pairingUntil - millis()) > 0;
@@ -249,9 +272,99 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     evlog::add("bt ready %s (%s, %s)%s", nameOf(id, 0).c_str(), isMac(id) ? "Mac" : "PC", wasKnown ? "paired before" : "new pairing",
                otherInUse ? ", keys stay on the computer in use" : ", gets the keys");
     connects = connects + 1;
+    server->updateConnParams(desc->conn_handle, 24, 40, 4, 400);
     readHostName(desc->conn_handle, id);
   }
 } serverCallbacks;
+
+// ---------------------------------------------------------------- pairing diagnostics
+
+// Every GAP event goes through here too, so the log shows why a pairing or a link failed
+// (status and reason codes, as NimBLE gives them: 0x0400 + reason for the controller, 0x0500 + reason
+// for pairing failures on our side, 0x0600 + reason for the computer's).
+static ble_gap_event_listener gapListener;
+
+static int onGapEvent(struct ble_gap_event *e, void *) {
+  switch (e->type) {
+    case BLE_GAP_EVENT_ENC_CHANGE:
+      if (e->enc_change.status)
+        evlog::add("bt encryption failed handle=%d status=0x%04x bufs=%d", e->enc_change.conn_handle, e->enc_change.status, os_msys_num_free());
+      break;
+    case BLE_GAP_EVENT_DISCONNECT:
+      evlog::add("bt link closed handle=%d reason=0x%04x", e->disconnect.conn.conn_handle, e->disconnect.reason);
+      break;
+    case BLE_GAP_EVENT_PASSKEY_ACTION:
+      evlog::add("bt pairing asks for passkey action %d", e->passkey.params.action);
+      break;
+    case BLE_GAP_EVENT_REPEAT_PAIRING:
+      evlog::add("bt computer is pairing again over an old pairing");
+      break;
+    case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
+      evlog::add("bt phy update handle=%d status=0x%04x tx=%d rx=%d", e->phy_updated.conn_handle, e->phy_updated.status,
+                 e->phy_updated.tx_phy, e->phy_updated.rx_phy);
+      break;
+    case BLE_GAP_EVENT_CONN_UPDATE:
+      if (e->conn_update.status) evlog::add("bt connection update failed status=0x%04x", e->conn_update.status);
+      break;
+    default: break;
+  }
+  return 0;
+}
+
+// While the pairing window is open (and a minute after), NimBLE's own debug lines go into the event
+// log, so a pairing that stalls shows which step it stopped at. Outside that, they are dropped.
+static vprintf_like_t serialVprintf = nullptr;
+static uint32_t traceLines = 0;
+
+static int captureLog(const char *fmt, va_list ap) {
+  bool tracing = pairingUntil && (int32_t)(pairingUntil + 60000 - millis()) > 0 && traceLines < 400;
+  if (tracing && strstr(fmt, "%")) {
+    char buf[150];
+    va_list copy;
+    va_copy(copy, ap);
+    int n = vsnprintf(buf, sizeof buf, fmt, copy);
+    va_end(copy);
+    if (n > 0 && strstr(buf, "NimBLE")) {
+      // Drop the color codes and "(timestamp) NimBLE:" prefix; keep the message.
+      char *m = strstr(buf, "NimBLE: ");
+      m = m ? m + 8 : buf;
+      for (char *c = m; *c; c++)
+        if (*c == '\n' || *c == '\r' || *c == 27) *c = ' ';
+      // Hex dumps come one byte per call ("0x04 "): gather them into one line of bytes.
+      static char hex[100];
+      static size_t hexLen = 0;
+      while (*m == ' ') m++;
+      if (!strncmp(m, "0x", 2) && strlen(m) >= 4) {
+        if (hexLen + 3 < sizeof hex) hex[hexLen++] = m[2], hex[hexLen++] = m[3], hex[hexLen++] = ' ', hex[hexLen] = 0;
+        return 0;
+      }
+      if (hexLen) {
+        traceLines++;
+        evlog::add("nimble   bytes: %s", hex);
+        hexLen = 0;
+      }
+      if (strlen(m) < 12) return 0;
+      traceLines++;
+      evlog::add("nimble %s", m);
+    }
+  }
+  return 0;  // nothing reads USB serial on battery; the event log has what matters
+}
+
+// NimBLE's stock store handler unpairs the oldest computer whenever its subscription table fills up,
+// which is how pairing the PC used to delete the Mac (and the other way round). Never unpair for a
+// subscription: drop that one subscription instead. Only a full pairing table (5th computer) unpairs.
+static int onStoreStatus(struct ble_store_status_event *event, void *arg) {
+  if (event->event_code == BLE_STORE_EVENT_OVERFLOW) {
+    if (event->overflow.obj_type == BLE_STORE_OBJ_TYPE_CCCD) {
+      evlog::add("bt subscription table full: kept every pairing");
+      return BLE_HS_ESTORE_CAP;
+    }
+    evlog::add("bt pairing table full: forgetting the oldest computer");
+    return ble_gap_unpair_oldest_peer();
+  }
+  return 0;
+}
 
 // ---------------------------------------------------------------- setup
 
@@ -261,10 +374,23 @@ void begin() {
   // forgotten. Drop them: each computer's own reported name is read again when it connects.
   for (int i = 0; i < 3; i++) prefs.remove(("n" + String(i)).c_str());
   NimBLEDevice::init("Smart Puck");
+  // After "Start fresh" the puck uses its own random address instead of the chip's, so computers
+  // see a new device with none of their old records for it (Windows kept one it wouldn't let go of).
+  uint8_t rnd[6];
+  if (prefs.getBytes("rndaddr", rnd, 6) == 6 && ble_hs_id_set_rnd(rnd) == 0) {
+    NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM);
+    evlog::add("bt using address %02x:%02x:%02x:%02x:%02x:%02x", rnd[5], rnd[4], rnd[3], rnd[2], rnd[1], rnd[0]);
+  }
+  // No code to type: "just works" pairing. The on-screen code (onPassKeyRequest)
+  // only comes up if this is switched to BLE_HS_IO_DISPLAY_ONLY with PIN protection.
   NimBLEDevice::setSecurityAuth(true, false, true);  // bonding, no PIN ("just works"), secure connections
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
   NimBLEDevice::setPower(ESP_PWR_LVL_P6);
 
+  ble_gap_event_listener_register(&gapListener, onGapEvent, nullptr);
+  ble_hs_cfg.store_status_cb = onStoreStatus;
+  esp_log_level_set("NimBLE", ESP_LOG_DEBUG);
+  serialVprintf = esp_log_set_vprintf(captureLog);
   server = NimBLEDevice::createServer();
   server->setCallbacks(&serverCallbacks);
 
@@ -326,6 +452,7 @@ void loop() {
   pruneDisconnected();
   // A computer that connects but never encrypts has keys for a pairing this puck no longer has
   // (Windows then drops and retries every minute). Only pairing again on that computer fixes it.
+  // Don't send it a Security Request: that stalled the other computer's encryption (tried in 0.23.0).
   for (auto &p : peers)
     if (!p.authenticated && !p.warned && now - p.at > 15000) {
       p.warned = true;
@@ -337,9 +464,42 @@ void loop() {
 
 // ---------------------------------------------------------------- pairing and targets
 
-void startPairing() { pairingUntil = millis() + 120000; }
+void startPairing() {
+  pairingUntil = millis() + 120000;
+  traceLines = 0;
+  evlog::add("bt pairing window open for 2 minutes");
+}
+
+void startFresh() {
+  uint8_t rnd[6];
+  esp_fill_random(rnd, sizeof rnd);
+  rnd[5] |= 0xC0;  // a random static address has the top two bits set (rnd[5] is the most significant byte)
+  for (auto &p : peers) server->disconnect(p.handle);
+  NimBLEDevice::deleteAllBonds();
+  prefs.clear();
+  prefs.putBytes("rndaddr", rnd, sizeof rnd);
+  evlog::add("bt start fresh: all pairings cleared, new address, restarting");
+  evlog::flush();
+  delay(300);
+  ESP.restart();
+}
 bool pairing() { return (int32_t)(pairingUntil - millis()) > 0; }
 int pairingSecondsLeft() { return pairing() ? (int)((pairingUntil - millis()) / 1000) : 0; }
+
+bool bondIsMac(int i) { return i >= 0 && i < NimBLEDevice::getNumBonds() && isMac(idOf(NimBLEDevice::getBondedAddress(i))); }
+
+void forgetBond(int i) {
+  if (i < 0 || i >= NimBLEDevice::getNumBonds()) return;
+  NimBLEAddress addr = NimBLEDevice::getBondedAddress(i);
+  std::string id = idOf(addr);
+  evlog::add("bt forget %s (%s)", nameOf(id, i).c_str(), id.c_str());
+  for (auto &p : peers)
+    if (p.id == id) server->disconnect(p.handle);
+  NimBLEDevice::deleteBond(addr);
+  known.erase(id);
+  for (char k : {'n', 'h', 'm'}) prefs.remove(keyFor(k, id).c_str());
+  if (targetId == id) targetId.clear(), prefs.remove("target");
+}
 
 void forgetAll() {
   for (auto &p : peers) server->disconnect(p.handle);
@@ -377,6 +537,7 @@ bool connectedIsMac(int i) {
 }
 
 uint32_t connectCount() { return connects; }
+uint32_t pairingPasskey() { return passkey; }
 uint32_t stalePairingAt() { return stalePairAt; }
 
 bool refusedSince(uint32_t since) { return refusedAt && (int32_t)(refusedAt - since) > 0; }

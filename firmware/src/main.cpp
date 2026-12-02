@@ -34,7 +34,7 @@
 #include "touch.h"
 #include "ui.h"
 
-#define FW_VERSION "0.22.0"
+#define FW_VERSION "0.27.0"
 
 // Pins from the display maker's examples.
 constexpr int PIN_LCD_PWR_EN1 = 1;   // LCD 3V3 rail
@@ -170,7 +170,7 @@ void sendHello() {
   JsonDocument doc;
   doc["evt"] = "hello";
   doc["fw"] = FW_VERSION;
-  doc["dev"] = "crowpanel128";
+  doc["dev"] = "smart-puck";
   doc["modes_version"] = lineupVersion;  // 0 = built-in modes
   net::describe(doc);
   printer::describe(doc);
@@ -376,6 +376,7 @@ void setup() {
   mbedtls_platform_set_calloc_free(tlsCalloc, heap_caps_free);
   Serial.setRxBufferSize(MAX_LINE);  // a whole mode lineup can arrive while a frame is drawing
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);  // on battery nothing reads USB; never let a write wait (it can stall Bluetooth)
   LittleFS.begin(true);  // formats the data partition on first boot
   evlog::begin(FW_VERSION);
 
