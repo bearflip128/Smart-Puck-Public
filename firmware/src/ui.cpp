@@ -156,6 +156,7 @@ struct State {
   uint32_t doneAt = 0;
   std::string pstate = "Printing";
   int btIdx = 0, btPaired = 0;  // settings: Bluetooth menu position / computers connected when pairing began
+  int btForget = 0;             // settings: the paired computer the Forget screen is about
   uint32_t skipAt = 0, lastDraw = 0, pulseAt = 0;  // media: last swipe / last frame / when the screen appeared
   bool skipNext = false;
   std::string skipTxt;
@@ -1702,7 +1703,7 @@ void resetModes() {
 
 // ---------------------------------------------------------------- settings mode
 
-enum SettingsEdit { SE_NONE, SE_WIFI_CONFIRM, SE_WIFI_SETUP, SE_TZ, SE_BRIGHTNESS, SE_BT, SE_BT_PAIR, SE_BT_FORGET };
+enum SettingsEdit { SE_NONE, SE_WIFI_CONFIRM, SE_WIFI_SETUP, SE_TZ, SE_BRIGHTNESS, SE_BT, SE_BT_PAIR, SE_BT_FORGET, SE_BT_FRESH };
 static const char *SETTINGS_ROWS[] = {"wifi", "bluetooth", "glow", "brightness", "tz", "about"};
 constexpr int SETTINGS_ROW_COUNT = 6;
 static bool glowOn = true;  // the RGB lights follow the screen color
@@ -1742,9 +1743,10 @@ static void sendSetting(const char *key, const char *str, int num) {
 
 static void settingsRotate(State &s, int d) {
   if (s.edit == SE_BT) {
-    int n = ble::connectedCount() + 3;  // one "Send to" per connected computer, then pair / forget / back
+    // One "Send to" per connected computer, pair, one "Forget" per paired computer, start fresh, back.
+    int n = ble::connectedCount() + 3 + ble::bondCount();
     s.btIdx = (s.btIdx + d + n) % n;
-  } else if (s.edit == SE_BT_FORGET) s.edit = SE_BT;
+  } else if (s.edit == SE_BT_FORGET || s.edit == SE_BT_FRESH) s.edit = SE_BT;
   else if (s.edit == SE_TZ) s.tzIdx = (s.tzIdx + d + TZ_COUNT) % TZ_COUNT;
   else if (s.edit == SE_BRIGHTNESS) s.bright = clampf(s.bright + d * 5, 5, 100), setBrightness(s.bright, false);
   else if (s.edit == SE_WIFI_CONFIRM) s.edit = SE_NONE;
@@ -1764,18 +1766,22 @@ static void settingsPress(Mode &m, State &s) {
         ble::startPairing();
         s.btPaired = c;
         s.edit = SE_BT_PAIR;
-      } else if (s.btIdx == c + 1) {
+      } else if (s.btIdx < c + 1 + ble::bondCount()) {
+        s.btForget = s.btIdx - c - 1;
         s.edit = SE_BT_FORGET;
+      } else if (s.btIdx == c + 1 + ble::bondCount()) {
+        s.edit = SE_BT_FRESH;
       } else {
         s.edit = SE_NONE;
       }
       break;
     }
     case SE_BT_PAIR: s.edit = SE_NONE; break;  // cancel
-    case SE_BT_FORGET:
-      ble::forgetAll();
-      s.btPaired = 0;
-      s.edit = SE_BT_PAIR;
+    case SE_BT_FRESH: ble::startFresh(); break;  // restarts the puck
+    case SE_BT_FORGET:  // only that computer; the other stays paired
+      ble::forgetBond(s.btForget);
+      s.btIdx = 0;
+      s.edit = SE_BT;
       break;
     case SE_WIFI_CONFIRM:
       s.edit = SE_WIFI_SETUP;
@@ -1866,13 +1872,21 @@ static void drawSettings(Mode &m, State &s) {
       return;
     }
   }
-  if (s.edit == SE_BT || s.edit == SE_BT_FORGET) {
+  if (s.edit == SE_BT || s.edit == SE_BT_FORGET || s.edit == SE_BT_FRESH) {
     int c = ble::connectedCount();
     arc(186, 8, 0, 360, m.color);
     label("Bluetooth", 100, 20, DIM);
+    if (s.edit == SE_BT_FRESH) {
+      label("Start Bluetooth fresh?", C - 30, 24, WHITE, 320);
+      label("New identity. Pair each computer once", C + 10, 16, DIM, 320);
+      label("Press to confirm", C + 64, 21, AMBER);
+      label("Turn to cancel", C + 96, 19, DIM);
+      return;
+    }
     if (s.edit == SE_BT_FORGET) {
-      label("Forget all computers?", C - 30, 24, WHITE, 320);
-      label("You'll need to pair again", C + 10, 18, DIM, 320);
+      snprintf(buf, sizeof buf, "Forget %s?", ble::bondName(s.btForget));
+      label(buf, C - 30, 24, WHITE, 320);
+      label(ble::bondIsMac(s.btForget) ? "Your Mac. The other stays paired" : "Your PC. The other stays paired", C + 10, 17, DIM, 320);
       label("Press to confirm", C + 64, 21, AMBER);
       label("Turn to cancel", C + 96, 19, DIM);
       return;
@@ -1884,13 +1898,18 @@ static void drawSettings(Mode &m, State &s) {
     } else if (s.btIdx == c) {
       label("Pair a new computer", C - 6, 28, WHITE, 320);
       label("Press to start", C + 40, 18, DIM);
-    } else if (s.btIdx == c + 1) {
-      label("Forget all computers", C - 6, 28, WHITE, 320);
-      label("Press to choose", C + 40, 18, DIM);
+    } else if (s.btIdx < c + 1 + ble::bondCount()) {
+      int b = s.btIdx - c - 1;
+      snprintf(buf, sizeof buf, "Forget %s", ble::bondName(b));
+      label(buf, C - 6, 28, WHITE, 320);
+      label(ble::bondIsMac(b) ? "Mac - press to choose" : "PC - press to choose", C + 40, 18, DIM, 320);
+    } else if (s.btIdx == c + 1 + ble::bondCount()) {
+      label("Start fresh", C - 6, 28, WHITE, 320);
+      label("If a computer won't pair", C + 40, 18, DIM, 320);
     } else {
       label("Back", C - 6, 36, WHITE);
     }
-    dots(c + 3, s.btIdx, C + 130);
+    dots(c + 3 + ble::bondCount(), s.btIdx, C + 130);
     return;
   }
   label("Settings", 92, 20, DIM);
@@ -2004,6 +2023,16 @@ void draw(lv_layer_t *layer) {
   if (booting) drawBoot();
   else if (menuOpen) drawMenu();
   else drawInterrupt();
+  // A computer is pairing: show the code to type on it, over whatever is on screen.
+  if (uint32_t code = ble::pairingPasskey()) {
+    char buf[16];
+    rect(0, 0, W, W, BLACK, 0.85f);
+    arc(186, 10, 0, 360, ACCENT);
+    label("Type this on your computer", C - 56, 18, DIM, 320);
+    snprintf(buf, sizeof buf, "%03lu %03lu", (unsigned long)(code / 1000), (unsigned long)(code % 1000));
+    label(buf, C + 4, 48, WHITE, 340);
+    label("then press Enter there", C + 62, 18, DIM, 320);
+  }
 }
 
 void begin(SendFn send) {

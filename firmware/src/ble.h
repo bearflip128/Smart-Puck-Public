@@ -36,6 +36,8 @@ void preferMac(bool mac);
 void hostActive(bool mac);
 // Counts paired computers connecting (each connection once it is encrypted); goes up by one each time.
 uint32_t connectCount();
+// The 6-digit code to type on the computer while it pairs, or 0.
+uint32_t pairingPasskey();
 // True if a computer tried to pair outside the pairing window after `since` (millis).
 bool refusedSince(uint32_t since);
 
@@ -44,6 +46,12 @@ void startPairing();
 bool pairing();
 int pairingSecondsLeft();
 void forgetAll();
+// New Bluetooth address and no pairings, then a restart: for a computer that holds stale records of
+// the puck and won't pair again. Every computer pairs once afterwards.
+void startFresh();
+// Forgets one paired computer (by pairing order, as bondName); the others stay paired.
+void forgetBond(int i);
+bool bondIsMac(int i);
 
 // Friendly names for paired computers (e.g. "PC", "Mac"), by pairing order; saved in flash.
 int bondCount();

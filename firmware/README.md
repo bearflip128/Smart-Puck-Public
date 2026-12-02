@@ -1,6 +1,6 @@
 # Smart Puck firmware
 
-Firmware for the 1.28" ESP32-S3 round knob display (ESP32-S3R8 with 8 MB PSRAM and 16 MB flash, GC9A01 240×240 round LCD, CST816D touch, rotary knob with push, 5 WS2812 RGB LEDs). It is written for PlatformIO with the Arduino framework and LVGL 9.
+Firmware for the 1.28" ESP32-32 rotary knob display (ESP32-S3R8 with 8 MB PSRAM and 16 MB flash, GC9A01 240×240 round LCD, CST816D touch, rotary knob with push, 5 WS2812 RGB LEDs). It is written for PlatformIO with the Arduino framework and LVGL 9.
 
 ## Build and flash
 
@@ -29,7 +29,7 @@ The first build generates a random over-the-air update password in `firmware/ota
 
 1. **Wi-Fi.** On first boot the puck opens a Wi-Fi network called **Smart Puck setup**. Join it from your phone or computer; a page opens (or go to `http://192.168.4.1`). Pick your Wi-Fi (2.4 GHz) and type its password. The puck saves it and joins on every boot after that. It sets its clock from the internet.
 2. **Time zone.** Hold the dial to open the menu, pick **Settings**, then **Time zone**.
-3. **Bluetooth.** In **Settings > Bluetooth**, choose **Pair a new computer**, then add a Bluetooth device on your computer and pick **Smart Puck**. It pairs as a keyboard with media keys and a scroll wheel, so it works on Windows and macOS with nothing installed. The puck remembers two computers and sends keys to the one you choose in Settings.
+3. **Bluetooth.** In **Settings > Bluetooth**, choose **Pair a new computer**, then add a Bluetooth device on your computer and pick **Smart Puck**. It pairs as a keyboard with media keys and a scroll wheel, so it works on Windows and macOS with nothing installed. There is no code to type. The puck remembers two computers (it names them Mac or PC; rename them on its web page) and sends keys to the one you choose in Settings.
 4. **Web page.** Once it's on Wi-Fi, open `http://smart-puck.local/` (or the IP shown in **Settings > Wi-Fi**) for the status page, printer setup and an event log.
 
 ## Using it
@@ -73,6 +73,13 @@ The puck reads print progress straight from a Bambu Lab printer on your network 
 
 Bambu printers accept only one local MQTT connection at a time, so close any other local tool that connects to the printer the same way.
 
+## Bluetooth troubleshooting
+
+- **Windows says "Try connecting your device again"** or the puck shows **Pair this computer again**: remove **Smart Puck** from the computer's Bluetooth settings, choose **Pair a new computer** on the puck, then add it on the computer again. The pairing window stays open for 2 minutes.
+- **One computer misbehaves:** in **Settings > Bluetooth**, use **Forget** on just that computer and pair it again. The other computer stays paired.
+- **Still stuck:** **Settings > Bluetooth > Start fresh** gives the puck a new Bluetooth identity and forgets every computer. Remove **Smart Puck** from each computer's Bluetooth settings, then pair them again.
+- The event log at `http://smart-puck.local/log` shows each pairing step, which helps when asking for help.
+
 ## Over-the-air updates
 
 After the first USB flash, update over Wi-Fi:
@@ -90,7 +97,7 @@ The charge board in the case passes power only, so the USB-C port on the case ca
 Over USB the puck speaks one JSON object per line at 115200 baud. `tools/puck_monitor.py` prints its events and lets you type an app name to switch modes the way the companion would.
 
 Puck to computer:
-- `{"evt":"hello","fw":"0.22.0","dev":"crowpanel128"}` at boot and in reply to `{"t":"hello"}`
+- `{"evt":"hello","fw":"0.27.0","dev":"smart-puck"}` at boot and in reply to `{"t":"hello"}`
 - `{"evt":"action","mode":"media","in":"turn_right","do":"spotify.vol_up"}` for each turn or press
 - `{"evt":"pin","mode":"media"}` when a mode is pinned from the menu (`"mode":null` for Auto)
 
